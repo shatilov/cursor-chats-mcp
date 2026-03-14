@@ -1,0 +1,45 @@
+{
+  "name": "cursor-chats-mcp",
+  "displayName": "Cursor Chats MCP",
+  "description": "Управление чатами агентов через MCP",
+  "version": "0.1.0",
+  "publisher": "airetry",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "cursor-chats.triggerSubmit",
+        "title": "Cursor Chats: Submit message (send)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "cursor-chats.triggerSubmit",
+        "key": "ctrl+enter",
+        "mac": "cmd+enter",
+        "when": "composerInputFocus || inputFocus"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p . && cp src/mcp-server.js out/mcp-server.js",
+    "watch": "tsc -p . -w"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.0",
+    "@types/node": "^20.10.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "better-sqlite3": "^11.0.0",
+    "zod": "^3.22.0"
+  }
+}
