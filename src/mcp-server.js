@@ -779,7 +779,7 @@ async function main() {
   });
 
   server.registerTool("create_chat", {
-    description: "Создать новый чат в Cursor через UUID-handshake и вернуть реальный chat_id",
+    description: "Рекомендуемый первый шаг: создать новый чат в текущем проекте через UUID-handshake и вернуть стабильный реальный chat_id. После этого chat_id нужно сохранить и использовать для всех следующих сообщений в этом чате.",
     inputSchema: z.object({}).strict(),
   }, async () => {
     const result = await bootstrapChatViaUuid(8, 200);
@@ -795,10 +795,10 @@ async function main() {
   });
 
   server.registerTool("send_chat_message", {
-    description: "Отправить текст в конкретный chat_id. Если chat_id не передан, сначала создать новый чат через UUID-handshake.",
+    description: "Отправить текст в уже известный chat_id без ожидания ответа. Предпочтительный flow: сначала вызвать create_chat, сохранить chat_id и затем переиспользовать его здесь. Если chat_id не передан, будет автоматически создан новый чат.",
     inputSchema: z.object({
-      text: z.string().describe("Текст сообщения"),
-      chat_id: z.string().optional().describe("Реальный chat_id; если не передан, будет создан новый чат"),
+      text: z.string().describe("Текст сообщения или бизнес-запрос, который нужно отправить в чат"),
+      chat_id: z.string().optional().describe("Стабильный chat_id, обычно полученный из create_chat; если не передан, будет создан новый чат"),
     }).strict(),
   }, async (args) => {
     let chatId = args.chat_id ?? null;
@@ -828,10 +828,10 @@ async function main() {
   });
 
   server.registerTool("send_message_and_wait", {
-    description: "Отправить сообщение в chat_id и ждать нового ответа ассистента. Если chat_id не передан, сначала создать новый чат через UUID-handshake.",
+    description: "Рекомендуемый инструмент для основного бизнес-flow: отправить сообщение в уже известный chat_id, дождаться нового ответа ассистента и вернуть его по MCP. Предпочтительный сценарий: create_chat -> сохранить chat_id -> send_message_and_wait(chat_id, text) -> вернуть поле reply пользователю.",
     inputSchema: z.object({
-      text: z.string().describe("Текст сообщения"),
-      chat_id: z.string().optional().describe("Реальный chat_id; если не передан, будет создан новый чат"),
+      text: z.string().describe("Бизнес-запрос или сообщение, на которое нужно получить ответ ассистента"),
+      chat_id: z.string().optional().describe("Стабильный chat_id, обычно полученный из create_chat; если не передан, будет создан новый чат"),
       timeout_seconds: z.number().optional().describe("Макс. время ожидания в секундах"),
       poll_interval_ms: z.number().optional().describe("Интервал опроса в мс"),
     }).strict(),
