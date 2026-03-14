@@ -89,6 +89,16 @@ const FOCUS_RESOLUTION_TIMEOUT_MS = 700;
 const SQLITE_TIMEOUT_MS = 1200;
 const SUBMIT_VERIFY_TIMEOUT_MS = 2500;
 const SUBMIT_VERIFY_POLL_MS = 120;
+const COMPOSER_TEXT_SYNC_TIMEOUT_MS = 1500;
+const NEW_CHAT_SEND_BUTTON_RIGHT_OFFSET = 202;
+const NEW_CHAT_SEND_BUTTON_TOP_OFFSET = 163;
+
+type WindowBounds = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -193,6 +203,63 @@ function readComposerDataFromDb(dbPath: string | null): Record<string, unknown> 
     return parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : null;
   } catch {
     return null;
+  }
+}
+
+function readJsonLineFromSqlite(dbPath: string | null, sql: string): Record<string, unknown> | null {
+  if (!dbPath || !fs.existsSync(dbPath)) {
+    return null;
+  }
+  try {
+    const raw = child_process.execFileSync(
+      "sqlite3",
+      [dbPath, sql],
+      {
+        encoding: "utf8",
+        timeout: SQLITE_TIMEOUT_MS,
+        maxBuffer: 8 * 1024 * 1024,
+      },
+    ).trim();
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+function readJsonLinesFromSqlite(dbPath: string | null, sql: string): Record<string, unknown>[] {
+  if (!dbPath || !fs.existsSync(dbPath)) {
+    return [];
+  }
+  try {
+    const raw = child_process.execFileSync(
+      "sqlite3",
+      [dbPath, sql],
+      {
+        encoding: "utf8",
+        timeout: SQLITE_TIMEOUT_MS,
+        maxBuffer: 8 * 1024 * 1024,
+      },
+    ).trim();
+    if (!raw) {
+      return [];
+    }
+    return raw
+      .split(/\r?\n/)
+      .map((line) => {
+        try {
+          const parsed = JSON.parse(line);
+          return parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : null;
+        } catch {
+          return null;
+        }
+      })
+      .filter((item): item is Record<string, unknown> => Boolean(item));
+  } catch {
+    return [];
   }
 }
 
@@ -370,11 +437,65 @@ function simulateEnterKey(): Promise<boolean> {
   return simulateKeyCode(36);
 }
 
+function normalizePromptText(value: string): string {
+  return value.replace(/\r\n/g, "\n").trim();
+}
+
 function getComposerEntryFromDb(dbPath: string | null, composerId: string | null): ComposerEntry | null {
   if (!composerId) {
     return null;
   }
   return getWorkspaceComposerStateFromDb(dbPath).entries.find((entry) => entry.composerId === composerId) ?? null;
+}
+
+function getGlobalComposerDataFromDb(dbPath: string | null, composerId: string | null): Record<string, unknown> | null {
+  if (!composerId) {
+    return null;
+  }
+  return readJsonLineFromSqlite(dbPath, `select value from cursorDiskKV where key='composerData:${composerId}';`);
+}
+
+function getGlobalBubbleRowsFromDb(dbPath: string | null, composerId: string | null): Record<string, unknown>[] {
+  if (!composerId) {
+    return [];
+  }
+  return readJsonLinesFromSqlite(dbPath, `select value from cursorDiskKV where key like 'bubbleId:${composerId}:%' order by key;`);
+}
+
+function getBubbleText(bubble: Record<string, unknown>): string | null {
+  const candidates = [
+    bubble.text,
+    bubble.plainText,
+    bubble.markdown,
+    bubble.content,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+async function waitForComposerText(
+  dbPath: string | null,
+  composerId: string | null,
+  expectedText: string | null,
+  timeoutMs = COMPOSER_TEXT_SYNC_TIMEOUT_MS,
+): Promise<boolean> {
+  if (!composerId || !expectedText) {
+    return false;
+  }
+  const expected = normalizePromptText(expectedText);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const composerData = getGlobalComposerDataFromDb(dbPath, composerId);
+    if (composerData && typeof composerData.text === "string" && normalizePromptText(composerData.text) === expected) {
+      return true;
+    }
+    await sleep(SUBMIT_VERIFY_POLL_MS);
+  }
+  return false;
 }
 
 async function waitForSubmittedComposer(
@@ -396,47 +517,170 @@ async function waitForSubmittedComposer(
   return false;
 }
 
+async function waitForSubmittedBubble(
+  dbPath: string | null,
+  composerId: string | null,
+  expectedText: string | null,
+  timeoutMs = SUBMIT_VERIFY_TIMEOUT_MS,
+): Promise<boolean> {
+  if (!composerId || !expectedText) {
+    return false;
+  }
+  const expected = normalizePromptText(expectedText);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const bubbles = getGlobalBubbleRowsFromDb(dbPath, composerId);
+    const found = bubbles.some((bubble) => bubble.type === 1 && normalizePromptText(getBubbleText(bubble) ?? "") === expected);
+    if (found) {
+      return true;
+    }
+    await sleep(SUBMIT_VERIFY_POLL_MS);
+  }
+  return false;
+}
+
+async function waitForSubmitConfirmation(
+  workspaceDbPath: string | null,
+  globalDbPath: string | null,
+  composerId: string | null,
+  expectedText: string | null,
+): Promise<boolean> {
+  if (composerId && expectedText) {
+    return await waitForSubmittedBubble(globalDbPath, composerId, expectedText);
+  }
+  return await waitForSubmittedComposer(workspaceDbPath, composerId);
+}
+
+function parseNumericTuple(raw: string): number[] {
+  return (raw.match(/-?\d+/g) ?? []).map((item) => Number(item));
+}
+
+function getCursorWindowBounds(): WindowBounds | null {
+  if (process.platform !== "darwin") {
+    return null;
+  }
+  try {
+    const posRaw = child_process.execFileSync(
+      "osascript",
+      ["-e", "tell application \"System Events\" to tell process \"Cursor\" to get value of attribute \"AXPosition\" of front window"],
+      { encoding: "utf8", timeout: 2000 },
+    );
+    const sizeRaw = child_process.execFileSync(
+      "osascript",
+      ["-e", "tell application \"System Events\" to tell process \"Cursor\" to get value of attribute \"AXSize\" of front window"],
+      { encoding: "utf8", timeout: 2000 },
+    );
+    const [x, y] = parseNumericTuple(posRaw);
+    const [width, height] = parseNumericTuple(sizeRaw);
+    if ([x, y, width, height].some((value) => !Number.isFinite(value))) {
+      return null;
+    }
+    return { x, y, width, height };
+  } catch {
+    return null;
+  }
+}
+
+function clickMouseAt(x: number, y: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (process.platform !== "darwin") {
+      resolve(false);
+      return;
+    }
+    const script = [
+      "import CoreGraphics",
+      "import Foundation",
+      `let p = CGPoint(x: ${x}, y: ${y})`,
+      "let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left)!",
+      "let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left)!",
+      "down.post(tap: .cghidEventTap)",
+      "usleep(50000)",
+      "up.post(tap: .cghidEventTap)",
+    ].join("\n");
+    child_process.execFile(
+      "swift",
+      ["-e", script],
+      { timeout: 3000 },
+      (err) => resolve(!err),
+    );
+  });
+}
+
+async function clickNewChatSendButton(): Promise<boolean> {
+  const bounds = getCursorWindowBounds();
+  if (!bounds) {
+    return false;
+  }
+  const x = bounds.x + bounds.width - NEW_CHAT_SEND_BUTTON_RIGHT_OFFSET;
+  const y = bounds.y + NEW_CHAT_SEND_BUTTON_TOP_OFFSET;
+  const activated = await runAppleScript([
+    "tell application \"Cursor\" to activate",
+    "delay 0.1",
+  ]);
+  if (!activated) {
+    return false;
+  }
+  return await clickMouseAt(x, y);
+}
+
 async function trySubmit(
   run: CommandRunner,
   workspaceDbPath: string | null,
+  globalDbPath: string | null,
   composerId: string | null,
+  expectedText: string | null,
   availableCommandIds: Set<string>,
+  preferClickSubmit = false,
   log?: Logger,
 ): Promise<SubmitResult> {
   await sleep(200);
+  if (preferClickSubmit && await clickNewChatSendButton()) {
+    if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, expectedText)) {
+      return { command: "mouse:send-button", submitted: true };
+    }
+    log?.("mouse:send-button clicked but no user bubble appeared");
+  }
+
   if (await simulateCommandEnterKey()) {
-    if (!composerId || await waitForSubmittedComposer(workspaceDbPath, composerId)) {
+    if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, expectedText)) {
       return { command: "keyboard:cmd+enter", submitted: true };
     }
-    log?.("keyboard:cmd+enter executed but composer remained draft");
+    log?.("keyboard:cmd+enter executed but no submit confirmation appeared");
   }
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     await sleep(150);
     for (const id of filterKnownCommands(SUBMIT_IDS, availableCommandIds)) {
       if (await tryCommand(run, id)) {
-        if (!composerId || await waitForSubmittedComposer(workspaceDbPath, composerId)) {
+        if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, expectedText)) {
           return { command: id, submitted: true };
         }
-        log?.(`${id} executed but composer remained draft`);
+        log?.(`${id} executed but no submit confirmation appeared`);
       }
     }
     await sleep(250);
   }
 
+  if (!preferClickSubmit && await clickNewChatSendButton()) {
+    if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, expectedText)) {
+      return { command: "mouse:send-button", submitted: true };
+    }
+    log?.("mouse:send-button clicked but no user bubble appeared");
+  }
+
   if (await simulateEnterKey()) {
-    if (!composerId || await waitForSubmittedComposer(workspaceDbPath, composerId)) {
+    if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, expectedText)) {
       return { command: "keyboard:enter", submitted: true };
     }
-    log?.("keyboard:enter executed but composer remained draft");
+    log?.("keyboard:enter executed but no submit confirmation appeared");
   }
 
   for (const id of filterKnownCommands(SUBMIT_IDS, availableCommandIds)) {
     if (await tryCommand(run, id)) {
-      if (!composerId || await waitForSubmittedComposer(workspaceDbPath, composerId)) {
+      if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, expectedText)) {
         return { command: id, submitted: true };
       }
-      log?.(`${id} executed but composer remained draft`);
+      log?.(`${id} executed but no submit confirmation appeared`);
     }
   }
 
@@ -830,8 +1074,18 @@ export function activate(context: vscode.ExtensionContext): void {
           const activeComposerId = targetResult.composerId
             ?? pickComposerId(baseline.selectedIds, await getSelectedComposerIds(run))
             ?? null;
+          await waitForComposerText(globalStateVscdb, activeComposerId, text);
           await sleep(300);
-          const submitResult = await trySubmit(run, stateVscdb, activeComposerId, availableCommandIds, log);
+          const submitResult = await trySubmit(
+            run,
+            stateVscdb,
+            globalStateVscdb,
+            activeComposerId,
+            text,
+            availableCommandIds,
+            createNewChat && text.includes("\n"),
+            log,
+          );
           const ok = submitResult.submitted;
           const composerId = submitResult.submitted
             ? (targetResult.composerId ?? activeComposerId ?? (!createCommand ? baseline.selectedIds[0] ?? null : null))
@@ -914,7 +1168,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const run: CommandRunner = (id: string, ...args: unknown[]) => executeCommand(id, ...args);
       const availableCommandIds = await getAvailableCommandIds();
       const selectedIds = await getSelectedComposerIds(run);
-      await trySubmit(run, stateVscdb, selectedIds[0] ?? null, availableCommandIds, log);
+      await trySubmit(run, stateVscdb, globalStateVscdb, selectedIds[0] ?? null, null, availableCommandIds, false, log);
     })
   );
   context.subscriptions.push({
