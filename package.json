@@ -4,6 +4,14 @@
   "description": "Управление чатами агентов через MCP",
   "version": "0.1.0",
   "publisher": "airetry",
+  "repository": {
+    "type": "git",
+    "url": "git@github.com:shatilov/cursor-chats-mcp.git"
+  },
+  "homepage": "https://github.com/shatilov/cursor-chats-mcp",
+  "bugs": {
+    "url": "https://github.com/shatilov/cursor-chats-mcp/issues"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
