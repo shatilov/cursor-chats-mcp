@@ -539,14 +539,49 @@ async function waitForSubmittedBubble(
   return false;
 }
 
+function getUserBubbleIds(
+  dbPath: string | null,
+  composerId: string | null,
+): string[] {
+  return getGlobalBubbleRowsFromDb(dbPath, composerId)
+    .filter((bubble) => bubble.type === 1 && typeof bubble.bubbleId === "string")
+    .map((bubble) => bubble.bubbleId as string);
+}
+
+async function waitForNewUserBubble(
+  dbPath: string | null,
+  composerId: string | null,
+  beforeBubbleIds: string[],
+  timeoutMs = SUBMIT_VERIFY_TIMEOUT_MS,
+): Promise<boolean> {
+  if (!composerId) {
+    return false;
+  }
+  const before = new Set(beforeBubbleIds);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const bubbles = getGlobalBubbleRowsFromDb(dbPath, composerId);
+    const found = bubbles.some((bubble) => bubble.type === 1 && typeof bubble.bubbleId === "string" && !before.has(bubble.bubbleId as string));
+    if (found) {
+      return true;
+    }
+    await sleep(SUBMIT_VERIFY_POLL_MS);
+  }
+  return false;
+}
+
 async function waitForSubmitConfirmation(
   workspaceDbPath: string | null,
   globalDbPath: string | null,
   composerId: string | null,
+  beforeBubbleIds: string[],
   expectedText: string | null,
 ): Promise<boolean> {
+  if (composerId && await waitForNewUserBubble(globalDbPath, composerId, beforeBubbleIds)) {
+    return true;
+  }
   if (composerId && expectedText) {
-    return await waitForSubmittedBubble(globalDbPath, composerId, expectedText);
+    return await waitForSubmittedBubble(globalDbPath, composerId, expectedText, 800);
   }
   return await waitForSubmittedComposer(workspaceDbPath, composerId);
 }
@@ -628,6 +663,7 @@ async function trySubmit(
   workspaceDbPath: string | null,
   globalDbPath: string | null,
   composerId: string | null,
+  beforeBubbleIds: string[],
   expectedText: string | null,
   availableCommandIds: Set<string>,
   preferClickSubmit = false,
@@ -635,14 +671,14 @@ async function trySubmit(
 ): Promise<SubmitResult> {
   await sleep(200);
   if (preferClickSubmit && await clickNewChatSendButton()) {
-    if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, expectedText)) {
+    if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, beforeBubbleIds, expectedText)) {
       return { command: "mouse:send-button", submitted: true };
     }
     log?.("mouse:send-button clicked but no user bubble appeared");
   }
 
   if (await simulateCommandEnterKey()) {
-    if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, expectedText)) {
+    if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, beforeBubbleIds, expectedText)) {
       return { command: "keyboard:cmd+enter", submitted: true };
     }
     log?.("keyboard:cmd+enter executed but no submit confirmation appeared");
@@ -652,7 +688,7 @@ async function trySubmit(
     await sleep(150);
     for (const id of filterKnownCommands(SUBMIT_IDS, availableCommandIds)) {
       if (await tryCommand(run, id)) {
-        if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, expectedText)) {
+        if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, beforeBubbleIds, expectedText)) {
           return { command: id, submitted: true };
         }
         log?.(`${id} executed but no submit confirmation appeared`);
@@ -662,14 +698,14 @@ async function trySubmit(
   }
 
   if (!preferClickSubmit && await clickNewChatSendButton()) {
-    if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, expectedText)) {
+    if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, beforeBubbleIds, expectedText)) {
       return { command: "mouse:send-button", submitted: true };
     }
     log?.("mouse:send-button clicked but no user bubble appeared");
   }
 
   if (await simulateEnterKey()) {
-    if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, expectedText)) {
+    if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, beforeBubbleIds, expectedText)) {
       return { command: "keyboard:enter", submitted: true };
     }
     log?.("keyboard:enter executed but no submit confirmation appeared");
@@ -677,7 +713,7 @@ async function trySubmit(
 
   for (const id of filterKnownCommands(SUBMIT_IDS, availableCommandIds)) {
     if (await tryCommand(run, id)) {
-      if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, expectedText)) {
+      if (!composerId || await waitForSubmitConfirmation(workspaceDbPath, globalDbPath, composerId, beforeBubbleIds, expectedText)) {
         return { command: id, submitted: true };
       }
       log?.(`${id} executed but no submit confirmation appeared`);
@@ -1074,6 +1110,7 @@ export function activate(context: vscode.ExtensionContext): void {
           const activeComposerId = targetResult.composerId
             ?? pickComposerId(baseline.selectedIds, await getSelectedComposerIds(run))
             ?? null;
+          const submitBaselineBubbleIds = getUserBubbleIds(globalStateVscdb, activeComposerId);
           await waitForComposerText(globalStateVscdb, activeComposerId, text);
           await sleep(300);
           const submitResult = await trySubmit(
@@ -1081,6 +1118,7 @@ export function activate(context: vscode.ExtensionContext): void {
             stateVscdb,
             globalStateVscdb,
             activeComposerId,
+            submitBaselineBubbleIds,
             text,
             availableCommandIds,
             createNewChat && text.includes("\n"),
@@ -1168,7 +1206,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const run: CommandRunner = (id: string, ...args: unknown[]) => executeCommand(id, ...args);
       const availableCommandIds = await getAvailableCommandIds();
       const selectedIds = await getSelectedComposerIds(run);
-      await trySubmit(run, stateVscdb, globalStateVscdb, selectedIds[0] ?? null, null, availableCommandIds, false, log);
+      await trySubmit(run, stateVscdb, globalStateVscdb, selectedIds[0] ?? null, [], null, availableCommandIds, false, log);
     })
   );
   context.subscriptions.push({

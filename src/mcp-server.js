@@ -597,14 +597,6 @@ async function bootstrapChatViaUuid(timeoutSeconds = 8, pollIntervalMs = 200) {
   if (!sendResult.ok) {
     return { ok: false, error: sendResult.error || "handshake send failed", marker, send_result: sendResult };
   }
-  if (sendResult.submitted === false) {
-    return {
-      ok: false,
-      error: "handshake message created but not submitted",
-      marker,
-      send_result: sendResult,
-    };
-  }
 
   const match = await waitForChatByText(globalDbPath, marker, timeoutSeconds * 1000, pollIntervalMs);
   if (!match) {
@@ -875,19 +867,6 @@ async function main() {
         }],
       };
     }
-    if (sendResult.submitted === false) {
-      return {
-        content: [{
-          type: "text",
-          text: JSON.stringify({
-            ok: false,
-            error: "message created but not submitted",
-            chat_id: chatId,
-            details: sendResult,
-          }, null, 2),
-        }],
-      };
-    }
 
     const waitResult = await waitForNextAssistantReply(
       globalDbPath,
@@ -907,6 +886,7 @@ async function main() {
             chat_id: chatId,
             reply: waitResult.reply,
             state: waitResult.state,
+            send_result: sendResult,
             bootstrap: bootstrap ? {
               marker: bootstrap.marker,
               reply_confirmed: bootstrap.reply_confirmed,
@@ -925,6 +905,7 @@ async function main() {
           error: "timeout",
           chat_id: chatId,
           state,
+          send_result: sendResult,
           bootstrap: bootstrap ? {
             marker: bootstrap.marker,
             reply_confirmed: bootstrap.reply_confirmed,
